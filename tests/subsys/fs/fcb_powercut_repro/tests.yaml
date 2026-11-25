@@ -1,0 +1,27 @@
+common:
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+    - native_sim/native/64
+
+tests:
+  repro.powercut:
+    tags: 
+    - zms 
+    - fcb
+
+  repro.powercut.double_writes:
+    tags: 
+    - zms 
+    - fcb
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_DOUBLE_WRITES=y
+
+  repro.powercut.double_writes.data_crc:
+    tags: 
+    - zms
+    extra_configs:
+      - CONFIG_FLASH_SIMULATOR_DOUBLE_WRITES=y
+      - CONFIG_ZMS_DATA_CRC=y
