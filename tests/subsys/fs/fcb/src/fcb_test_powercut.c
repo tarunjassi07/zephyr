@@ -7,6 +7,7 @@
 
 
 #include "fcb_test.h"
+#include "fcb_priv.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -209,4 +210,83 @@ ZTEST(fcb_powercut, test_torn_sector_header_recovery)
 	/* Verify new data can still be appended. */
 	zassert_ok(fcb_put(0x55),
 		   "Append failed after recovery");
+}
+
+/* ---- Regression Test 2 ---- */
+ZTEST(fcb_powercut, test_incomplete_sector_header_metadata)
+{
+	struct flash_sector *first_sector;
+	struct flash_sector *next_sector;
+	struct fcb_disk_area header;
+	int appends = 0;
+	int rc;
+
+	/* Pass 1: find when FCB opens the second sector. */
+	zassert_ok(fcb_reinit());
+
+	first_sector = powercut_fcb.f_active.fe_sector;
+
+	while (powercut_fcb.f_active.fe_sector == first_sector) {
+		zassert_true(appends < MAX_TEST_APPENDS,
+			     "Sector transition not reached");
+
+		zassert_ok(fcb_put(0x44));
+		appends++;
+	}
+
+	next_sector = powercut_fcb.f_active.fe_sector;
+
+	TC_PRINT("Sector transition at append #%d\n", appends);
+
+	/* Pass 2: restore the state before the sector transition. */
+	test_fcb_wipe();
+	zassert_ok(fcb_reinit());
+
+	for (int i = 0; i < appends - 1; i++) {
+		zassert_ok(fcb_put(0x44));
+	}
+
+	/*
+	 * Write only four bytes of the next sector header.
+	 * This leaves a complete magic field, but the version
+	 * and sector ID should remain erased.
+	 */
+	power_cut_during_next_write(4);
+
+	(void)fcb_put(0x44);
+
+	power_restore();
+
+	/* Read the damaged header directly from flash. */
+	zassert_ok(flash_area_read(powercut_fcb.fap,
+				  next_sector->fs_off,
+				  &header, sizeof(header)));
+
+	/* Verify that the intended partial-write state exists. */
+	zassert_equal(header.fd_magic, powercut_fcb.f_magic,
+		      "Header magic was not completely written");
+
+	zassert_equal(header.fd_ver, 0xFF,
+		      "Header version is not erased");
+
+	zassert_equal(header.fd_id, 0xFFFF,
+		      "Header sector ID is not erased");
+
+	/* Simulate a reboot without erasing the flash. */
+	rc = fcb_reinit();
+
+	TC_PRINT("fcb_init after incomplete metadata = %d\n", rc);
+
+	zassert_ok(rc, "FCB initialization failed: %d", rc);
+
+	/*
+	 * The incomplete second sector must not become
+	 * the oldest valid sector.
+	 */
+	zassert_true(powercut_fcb.f_oldest == first_sector,
+		     "Incomplete header corrupted sector ordering");
+
+	/* Previously committed entries must remain accessible. */
+	zassert_equal(fcb_count(), appends - 1,
+		      "Committed entries lost after recovery");
 }
