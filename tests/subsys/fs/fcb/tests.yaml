@@ -43,3 +43,11 @@ tests:
   filesystem.fcb.qemu_x86.fcb_0x00:
     extra_args: DTC_OVERLAY_FILE=boards/qemu_x86_ev_0x00.overlay
     platform_allow: qemu_x86
+  filesystem.fcb.powercut:
+    platform_allow:
+      - native_sim/native/64
+    extra_args:
+      - FCB_POWERCUT_TEST=ON
+      - CONFIG_FLASH_SIMULATOR_STATS=y
+      - CONFIG_STATS=y
+      - CONFIG_STATS_NAMES=y
