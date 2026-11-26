@@ -8,6 +8,7 @@
 
 #include "fcb_test.h"
 #include "fcb_priv.h"
+#include <errno.h>
 
 #include <stdint.h>
 #include <string.h>
@@ -138,6 +139,72 @@ static int fcb_count(void)
 
 	return count;
 }
+
+
+struct verify_context {
+	int index;
+	int expected_count;
+};
+
+static int verify_entry_cb(struct fcb_entry_ctx *ctx, void *arg)
+{
+	struct verify_context *state = arg;
+	uint8_t data[ENTRY_SIZE];
+	uint8_t expected;
+	int rc;
+
+	if (state->index >= state->expected_count) {
+		return -EOVERFLOW;
+	}
+
+	if (ctx->loc.fe_data_len != ENTRY_SIZE) {
+		return -EMSGSIZE;
+	}
+
+	rc = flash_area_read(ctx->fap,
+			     FCB_ENTRY_FA_DATA_OFF(ctx->loc),
+			     data, sizeof(data));
+	if (rc != 0) {
+		return rc;
+	}
+
+	/* Every byte in entry N should contain N's pattern. */
+	expected = (uint8_t)state->index;
+
+	for (size_t i = 0; i < sizeof(data); i++) {
+		if (data[i] != expected) {
+			TC_PRINT("Entry %d: byte %zu is 0x%02x, expected 0x%02x\n",
+				 state->index, i, data[i], expected);
+
+			return -EILSEQ;
+		}
+	}
+
+	state->index++;
+
+	return 0;
+}
+
+static void verify_committed_entries(int expected_count)
+{
+	struct verify_context state = {
+		.index = 0,
+		.expected_count = expected_count,
+	};
+	int rc;
+
+	rc = fcb_walk(&powercut_fcb, NULL,
+		      verify_entry_cb, &state);
+
+	zassert_ok(rc, "Entry verification failed: %d", rc);
+
+	zassert_equal(state.index, expected_count,
+		      "Expected %d entries, found %d",
+		      expected_count, state.index);
+
+	TC_PRINT("Verified %d committed entries\n", state.index);
+}
+
 
 /* ---- Ztest setup ---- */
 
@@ -289,4 +356,70 @@ ZTEST(fcb_powercut, test_incomplete_sector_header_metadata)
 	/* Previously committed entries must remain accessible. */
 	zassert_equal(fcb_count(), appends - 1,
 		      "Committed entries lost after recovery");
+}
+
+ZTEST(fcb_powercut, test_committed_data_preservation)
+{
+	struct flash_sector *first_sector;
+	int appends = 0;
+	int rc;
+
+	/*
+	 * Pass 1:
+	 * Find the append that opens the next sector.
+	 */
+	zassert_ok(fcb_reinit());
+
+	first_sector = powercut_fcb.f_active.fe_sector;
+
+	while (powercut_fcb.f_active.fe_sector == first_sector) {
+		zassert_true(appends < MAX_TEST_APPENDS,
+			     "Sector transition not reached");
+
+		zassert_ok(fcb_put(0x44));
+		appends++;
+	}
+
+	TC_PRINT("Sector transition at append #%d\n", appends);
+
+	/*
+	 * Pass 2:
+	 * Erase and recreate the state before the transition.
+	 */
+	test_fcb_wipe();
+	zassert_ok(fcb_reinit());
+
+	for (int i = 0; i < appends - 1; i++) {
+		zassert_ok(fcb_put((uint8_t)i));
+	}
+
+	/* Verify all entries before injecting the power cut. */
+	verify_committed_entries(appends - 1);
+
+	/*
+	 * Interrupt the next sector-header write
+	 * after two bytes, as in Test 1.
+	 */
+	power_cut_during_next_write(2);
+
+	(void)fcb_put(0xAA);
+
+	power_restore();
+
+	/*
+	 * Simulate reboot without erasing flash.
+	 */
+	rc = fcb_reinit();
+
+	TC_PRINT("fcb_init after torn header = %d\n", rc);
+
+	zassert_ok(rc,
+		   "FCB failed to recover before data verification: %d",
+		   rc);
+
+	/*
+	 * Verify all committed entries survived the restart.
+	 * The interrupted append must not be counted.
+	 */
+	verify_committed_entries(appends - 1);
 }
