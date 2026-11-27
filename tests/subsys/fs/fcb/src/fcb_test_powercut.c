@@ -358,6 +358,7 @@ ZTEST(fcb_powercut, test_incomplete_sector_header_metadata)
 		      "Committed entries lost after recovery");
 }
 
+/*******Regression Test 3*************/
 ZTEST(fcb_powercut, test_committed_data_preservation)
 {
 	struct flash_sector *first_sector;
@@ -422,4 +423,97 @@ ZTEST(fcb_powercut, test_committed_data_preservation)
 	 * The interrupted append must not be counted.
 	 */
 	verify_committed_entries(appends - 1);
+}
+
+/*
+ * Investigation-only sweep:
+ * Interrupt a sector-header write after 1 through 8 bytes.
+ */
+ZTEST(fcb_powercut, test_sector_header_byte_sweep)
+{
+	struct flash_sector *first_sector;
+	struct flash_sector *next_sector;
+	uint8_t header[sizeof(struct fcb_disk_area)];
+	int transition = 0;
+	int rc;
+
+	/*
+	 * Pass 1: find the append that opens the next sector.
+	 * The test fixture has already erased flash.
+	 */
+	zassert_ok(fcb_reinit());
+
+	first_sector = powercut_fcb.f_active.fe_sector;
+
+	while (powercut_fcb.f_active.fe_sector == first_sector) {
+		zassert_true(transition < MAX_TEST_APPENDS,
+			     "Sector transition not reached");
+
+		zassert_ok(fcb_put(0x44));
+		transition++;
+	}
+
+	next_sector = powercut_fcb.f_active.fe_sector;
+
+	TC_PRINT("SWEEP: sector transition at append #%d\n",
+		 transition);
+
+	TC_PRINT("SWEEP: cut,init_rc,oldest_sector,entry_count,header_hex\n");
+
+	/*
+	 * Pass 2: repeat the experiment for each cut position.
+	 */
+	for (uint32_t cut = 1; cut <= sizeof(header); cut++) {
+		int oldest_idx = -1;
+		int count = -1;
+
+		/* Restore a clean flash state for this run. */
+		power_restore();
+		test_fcb_wipe();
+		zassert_ok(fcb_reinit());
+
+		/* Replay entries before the sector transition. */
+		for (int i = 0; i < transition - 1; i++) {
+			zassert_ok(fcb_put(0x44));
+		}
+
+		/* Interrupt the next header write after cut bytes. */
+		power_cut_during_next_write(cut);
+
+		(void)fcb_put(0x44);
+
+		/* The power-cut condition must end before reboot. */
+		power_restore();
+
+		/* Inspect what was actually programmed. */
+		zassert_ok(flash_area_read(
+			powercut_fcb.fap,
+			next_sector->fs_off,
+			header,
+			sizeof(header)));
+
+		/* Rebuild runtime state without wiping flash. */
+		rc = fcb_reinit();
+
+		if (rc == 0) {
+			if (powercut_fcb.f_oldest != NULL) {
+				oldest_idx =
+					(int)(powercut_fcb.f_oldest -
+					      test_fcb_sector);
+			}
+
+			count = fcb_count();
+		}
+
+		/* Print one result row per interruption point. */
+		TC_PRINT("SWEEP: %u,%d,%d,%d,",
+			 cut, rc, oldest_idx, count);
+
+		for (size_t i = 0; i < sizeof(header); i++) {
+			TC_PRINT("%02x", header[i]);
+		}
+
+		TC_PRINT("\n");
+	}
+
 }
